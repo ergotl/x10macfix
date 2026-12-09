@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""x10mac - read / rewrite NIC MAC addresses on Supermicro X10SLM-F boards.
+
+The X10SLM-F has two Intel NICs:
+  * the PCH-integrated MAC + i217 PHY (driver e1000e), whose NVM lives in the
+    GbE region of the BIOS SPI flash (0x10000-0x1FFFF in X10SLM1.308);
+  * an Intel i210 (driver igb) with its own NVM.
+
+Flashing the BIOS with AFU /ME rewrites the GbE region with Supermicro's
+template, whose MAC is 88:88:88:88:87:88. This tool restores a MAC either
+online (ethtool -E, the driver rewrites the flash) or offline on a flash dump
+(to be written back with flashrom).
+"""
+
+import argparse
+import datetime
+import os
+import re
+import struct
+import subprocess
+import sys
+
+TEMPLATE_MAC = bytes.fromhex("888888888788")
+SUPPORTED_DRIVERS = ("e1000e", "igb")
+NVM_CHECKSUM_WORD = 0x3F
+NVM_SUM = 0xBABA
+NVM_COMPAT_WORD = 0x03          # LPT and later: bit 0 = checksum valid
+NVM_COMPAT_VALID_CSUM = 0x0001
+NVM_BANK_SIG_WORD = 0x13        # bits 15:14 == 10b -> valid bank
+REGION_NAMES = ("Descriptor", "BIOS", "ME", "GbE", "PDR")
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def die(msg, code=1):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def fmt_mac(b):
+    return ":".join(f"{x:02x}" for x in b)
+
+
+def parse_mac(text):
+    hexstr = re.sub(r"[:\-.]", "", text.strip())
+    if not re.fullmatch(r"[0-9a-fA-F]{12}", hexstr):
+        die(f"invalid MAC address: {text!r}")
+    mac = bytes.fromhex(hexstr)
+    if mac[0] & 0x01:
+        die(f"{fmt_mac(mac)} is a multicast/broadcast address")
+    if mac == b"\x00" * 6:
+        die("00:00:00:00:00:00 is not a valid MAC address")
+    if mac == TEMPLATE_MAC:
+        die("refusing to write the Supermicro template MAC")
+    return mac
+
+
+def mac_add(mac, delta):
+    n = (int.from_bytes(mac, "big") + delta) & 0xFFFFFFFFFFFF
+    return n.to_bytes(6, "big")
+
+
+def nvm_words(data, count=0x40):
+    return list(struct.unpack_from(f"<{count}H", data, 0))
+
+
+def checksum_state(data):
+    """Return (sum of words 0x00-0x3F, valid flag bit set)."""
+    w = nvm_words(data)
+    return sum(w) & 0xFFFF, bool(w[NVM_COMPAT_WORD] & NVM_COMPAT_VALID_CSUM)
+
+
+def bank_valid(data):
+    return (nvm_words(data)[NVM_BANK_SIG_WORD] & 0xC000) == 0x8000
+
+
+def mac_status(mac):
+    if mac == TEMPLATE_MAC:
+        return "CORRUPTED (Supermicro template)"
+    if mac in (b"\xff" * 6, b"\x00" * 6):
+        return "EMPTY"
+    return "ok"
+
+
+def run(cmd, data=None):
+    try:
+        return subprocess.run(cmd, input=data, capture_output=True, check=False)
+    except FileNotFoundError:
+        die(f"{cmd[0]} not found (install the ethtool package)")
+
+
+def require_root():
+    if os.geteuid() != 0:
+        die("this command needs root (sudo)")
+
+
+# --------------------------------------------------------------------------- #
+# Interface access (sysfs + ethtool)
+# --------------------------------------------------------------------------- #
+def sysfs(iface, rel):
+    try:
+        with open(f"/sys/class/net/{iface}/{rel}") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def iface_info(iface):
+    dev = f"/sys/class/net/{iface}/device"
+    if not os.path.exists(dev):
+        return None
+    drv = os.path.basename(os.path.realpath(f"{dev}/driver")) \
+        if os.path.exists(f"{dev}/driver") else "?"
+    vendor = sysfs(iface, "device/vendor")
+    device = sysfs(iface, "device/device")
+    return {
+        "iface": iface,
+        "driver": drv,
+        "pci": os.path.basename(os.path.realpath(dev)),
+        "vendor": int(vendor, 16) if vendor else None,
+        "device": int(device, 16) if device else None,
+        "cur_mac": sysfs(iface, "address"),
+    }
+
+
+def list_ifaces():
+    out = []
+    for iface in sorted(os.listdir("/sys/class/net")):
+        info = iface_info(iface)
+        if info:
+            out.append(info)
+    return out
+
+
+def perm_mac(iface):
+    r = run(["ethtool", "-P", iface])
+    m = re.search(r"([0-9a-f]{2}(?::[0-9a-f]{2}){5})", r.stdout.decode(errors="replace"))
+    return m.group(1) if m else None
+
+
+def read_nvm(iface):
+    r = run(["ethtool", "-e", iface, "raw", "on"])
+    if r.returncode != 0 or not r.stdout:
+        return None, r.stderr.decode(errors="replace").strip() or "no data"
+    return r.stdout, None
+
+
+def get_iface(iface):
+    info = iface_info(iface)
+    if not info:
+        die(f"{iface}: not a PCI network interface")
+    return info
+
+
+def backup_nvm(iface, path=None):
+    data, err = read_nvm(iface)
+    if data is None:
+        die(f"{iface}: cannot read NVM: {err}")
+    if path is None:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = f"x10mac-backup-{iface}-{fmt_mac(data[:6]).replace(':', '')}-{stamp}.bin"
+    with open(path, "wb") as f:
+        f.write(data)
+    return path, data
+
+
+# --------------------------------------------------------------------------- #
+# Commands: online
+# --------------------------------------------------------------------------- #
+def cmd_list(args):
+    infos = list_ifaces()
+    if not infos:
+        print("no PCI network interface found")
+        return
+    nvm_macs = {}
+    for info in infos:
+        data, err = read_nvm(info["iface"])
+        nvm = data[:6] if data and len(data) >= 6 else None
+        nvm_macs[info["iface"]] = nvm
+        ids = f"{info['vendor']:04x}:{info['device']:04x}" if info["vendor"] is not None else "?"
+        print(f"{info['iface']}  driver={info['driver']}  pci={info['pci']}  id={ids}")
+        print(f"    current MAC : {info['cur_mac']}")
+        print(f"    perm. MAC   : {perm_mac(info['iface']) or '?'}")
+        if nvm:
+            print(f"    NVM MAC     : {fmt_mac(nvm)}  [{mac_status(nvm)}]")
+        else:
+            print(f"    NVM MAC     : unreadable ({err})")
+
+    if os.geteuid() != 0 and not any(nvm_macs.values()):
+        print("\n(NVM reading needs root: run with sudo)")
+    bad = [i for i, m in nvm_macs.items() if m == TEMPLATE_MAC]
+    good = [m for m in nvm_macs.values() if m and mac_status(m) == "ok"]
+    if bad:
+        print()
+        print(f"Corrupted MAC on: {', '.join(bad)}")
+        if good:
+            hints = ", ".join(f"{fmt_mac(mac_add(m, -1))} / {fmt_mac(mac_add(m, 1))}" for m in good)
+            print(f"Hint only (other NIC -1/+1): {hints}")
+        print("Check the MAC label on the board before writing.")
+
+
+def cmd_read(args):
+    info = get_iface(args.iface)
+    data, err = read_nvm(args.iface)
+    if data is None:
+        die(f"{args.iface}: cannot read NVM: {err}")
+    print(f"{args.iface}  driver={info['driver']}  NVM size={len(data)} bytes")
+    mac = data[:6]
+    print(f"  MAC        : {fmt_mac(mac)}  [{mac_status(mac)}]")
+    if len(data) >= 0x80:
+        w = nvm_words(data)
+        s, flag = checksum_state(data)
+        print(f"  word 0x0D  : 0x{w[0x0D]:04x}  (device ID in NVM)")
+        print(f"  word 0x13  : 0x{w[0x13]:04x}  (bank signature {'valid' if bank_valid(data) else 'invalid'})")
+        print(f"  checksum   : sum=0x{s:04x} ({'OK' if s == NVM_SUM else 'not 0xBABA'}),"
+              f" valid-csum bit {'set' if flag else 'clear'}")
+    if args.dump:
+        for off in range(0, min(len(data), args.dump), 16):
+            print(f"  {off:04x}: {data[off:off + 16].hex(' ')}")
+
+
+def cmd_backup(args):
+    get_iface(args.iface)
+    path, data = backup_nvm(args.iface, args.output)
+    print(f"{args.iface}: {len(data)} bytes saved to {path}")
+
+
+def cmd_write(args):
+    require_root()
+    info = get_iface(args.iface)
+    mac = parse_mac(args.mac)
+    if info["driver"] not in SUPPORTED_DRIVERS and not args.force:
+        die(f"{args.iface}: driver {info['driver']} not supported (use --force)")
+    if info["vendor"] is None or info["device"] is None:
+        die(f"{args.iface}: cannot read PCI vendor/device ID")
+
+    old, err = read_nvm(args.iface)
+    if old is None:
+        die(f"{args.iface}: cannot read NVM: {err}")
+    print(f"{args.iface} ({info['driver']}): NVM MAC {fmt_mac(old[:6])} -> {fmt_mac(mac)}")
+    if old[:6] == mac:
+        print("Nothing to do: the NVM already holds this MAC.")
+        return
+
+    if not args.yes:
+        ans = input("Write this MAC to the NIC NVM (SPI flash)? [y/N] ")
+        if ans.strip().lower() not in ("y", "yes", "o", "oui"):
+            die("aborted", 2)
+
+    path, _ = backup_nvm(args.iface, args.backup)
+    print(f"Backup of current NVM: {path}")
+
+    magic = info["vendor"] | (info["device"] << 16)
+    r = run(["ethtool", "-E", args.iface, "magic", f"0x{magic:08x}",
+             "offset", "0", "length", "6"], data=mac)
+    if r.returncode != 0:
+        err = r.stderr.decode(errors="replace").strip()
+        hint = ("The flash region may be write-protected: use the offline "
+                "'image' mode with flashrom (see README.md).")
+        if info["driver"] == "e1000e" and "Invalid argument" in err:
+            hint = ("e1000e write-protects the NVM by default (WriteProtectNVM=1) and locks\n"
+                    "the GbE flash region until the next reboot. Reboot with this kernel\n"
+                    "parameter, then run this command again:\n"
+                    "    e1000e.WriteProtectNVM=0")
+        die(f"ethtool -E failed: {err}\n{hint}")
+
+    new, err = read_nvm(args.iface)
+    if new is None:
+        die(f"{args.iface}: cannot read NVM back: {err}")
+    if new[:6] != mac:
+        die(f"verification failed: NVM now reads {fmt_mac(new[:6])}")
+    print(f"OK: NVM MAC is now {fmt_mac(new[:6])}")
+    if len(new) >= 0x80:
+        s, _ = checksum_state(new)
+        print(f"NVM checksum: 0x{s:04x} ({'OK' if s == NVM_SUM else 'not 0xBABA'})")
+    print("Power the server off completely (unplug AC) and boot again "
+          "so the NIC loads the new MAC.")
+
+
+# --------------------------------------------------------------------------- #
+# Commands: offline flash image
+# --------------------------------------------------------------------------- #
+def parse_ifd(img):
+    off = img.find(b"\x5a\xa5\xf0\x0f", 0, 0x20)
+    if off < 0:
+        die("no Intel flash descriptor signature found (not a full SPI image?)")
+    flmap0 = struct.unpack_from("<I", img, off + 4)[0]
+    frba = ((flmap0 >> 16) & 0xFF) << 4
+    regions = {}
+    for i, name in enumerate(REGION_NAMES):
+        v = struct.unpack_from("<I", img, frba + 4 * i)[0]
+        base = (v & 0x7FFF) << 12
+        limit = (((v >> 16) & 0x7FFF) << 12) | 0xFFF
+        if limit > base:
+            regions[name] = (base, limit)
+    return regions
+
+
+def gbe_banks(img):
+    regions = parse_ifd(img)
+    if "GbE" not in regions:
+        die("this image has no GbE region")
+    base, limit = regions["GbE"]
+    bank_size = (limit - base + 1) // 2
+    return regions, [(n, base + n * bank_size) for n in (0, 1)]
+
+
+def load_image(path):
+    with open(path, "rb") as f:
+        return bytearray(f.read())
+
+
+def cmd_image_show(args):
+    img = load_image(args.file)
+    regions, banks = gbe_banks(img)
+    print(f"{args.file}: {len(img)} bytes")
+    for name, (b, l) in regions.items():
+        print(f"  region {name:<10} 0x{b:07x}-0x{l:07x}")
+    for n, off in banks:
+        data = img[off:off + 0x80]
+        valid = bank_valid(data)
+        line = f"  GbE bank {n} @0x{off:07x}: {'VALID' if valid else 'invalid'}"
+        if valid:
+            s, flag = checksum_state(data)
+            line += (f", MAC {fmt_mac(data[:6])} [{mac_status(data[:6])}],"
+                     f" sum=0x{s:04x} ({'OK' if s == NVM_SUM else 'not 0xBABA'}),"
+                     f" valid-csum bit {'set' if flag else 'clear'}")
+        print(line)
+
+
+def cmd_image_patch(args):
+    mac = parse_mac(args.mac)
+    if os.path.abspath(args.file) == os.path.abspath(args.output):
+        die("output must differ from input")
+    img = load_image(args.file)
+    _, banks = gbe_banks(img)
+    patched = 0
+    for n, off in banks:
+        if not bank_valid(img[off:off + 0x80]):
+            continue
+        img[off:off + 6] = mac
+        w = nvm_words(img[off:off + 0x80])
+        w[NVM_COMPAT_WORD] |= NVM_COMPAT_VALID_CSUM
+        w[NVM_CHECKSUM_WORD] = (NVM_SUM - sum(w[:NVM_CHECKSUM_WORD])) & 0xFFFF
+        struct.pack_into("<64H", img, off, *w)
+        print(f"GbE bank {n} @0x{off:07x}: MAC {fmt_mac(mac)}, checksum word 0x{w[0x3F]:04x}")
+        patched += 1
+    if not patched:
+        die("no valid GbE bank found")
+    with open(args.output, "wb") as f:
+        f.write(img)
+    print(f"Written {args.output}")
+    print("Write back only the GbE region (run as root on the server):")
+    print(f"  flashrom -p internal --ifd -i gbe -w {args.output}")
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    p = argparse.ArgumentParser(
+        prog="x10mac",
+        description="Read / rewrite NIC MAC addresses on Supermicro X10SLM-F (e1000e/igb).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("list", help="list NICs with current, permanent and NVM MAC")
+    s.set_defaults(func=cmd_list)
+
+    s = sub.add_parser("read", help="show the NVM of a NIC")
+    s.add_argument("iface")
+    s.add_argument("--dump", type=lambda x: int(x, 0), nargs="?", const=0x80, default=0,
+                   help="hex dump the first N bytes (default 0x80)")
+    s.set_defaults(func=cmd_read)
+
+    s = sub.add_parser("backup", help="save the raw NVM of a NIC to a file")
+    s.add_argument("iface")
+    s.add_argument("-o", "--output")
+    s.set_defaults(func=cmd_backup)
+
+    s = sub.add_parser("write", help="write a MAC to the NVM of a NIC (ethtool -E)")
+    s.add_argument("iface")
+    s.add_argument("mac")
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    s.add_argument("--backup", help="backup file path (default: auto-named in current dir)")
+    s.add_argument("--force", action="store_true", help="allow drivers other than e1000e/igb")
+    s.set_defaults(func=cmd_write)
+
+    s = sub.add_parser("image", help="offline mode on a full SPI flash dump")
+    isub = s.add_subparsers(dest="icmd", required=True)
+    i = isub.add_parser("show", help="show regions and GbE MAC of a flash image")
+    i.add_argument("file")
+    i.set_defaults(func=cmd_image_show)
+    i = isub.add_parser("patch", help="write a MAC into the GbE region of a flash image")
+    i.add_argument("file")
+    i.add_argument("mac")
+    i.add_argument("-o", "--output", required=True)
+    i.set_defaults(func=cmd_image_patch)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
